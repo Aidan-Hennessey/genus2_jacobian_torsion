@@ -31,3 +31,11 @@ That implementation corresponds to [Max Posthumus's masters thesis](https://fse.
 
 Various small snippets of this code were written with the help of AI. Such snippets are identified
 in inline comments.
+
+# Torsion growth for genus 2 curves over $\mathbb{Q}$
+
+This repo contains a file featuring a function TorsionGrowth, which takes in a Jacobian $J$ of a genus 2 curve $C$ over $\mathbb{Q}$, defined via a model $C : y^2=f(x)$, and a positive integer $d$. TorsionGrowth returns a list whose elements are the number fields $K$ of degree at most $d$ admitting primitive torsion for $J$, together with the groups $J(K)_{\rm tors}$ for each $K$. The general approach is to use $p$-adic lifting together with a height bound. An accompanying paper with more details is in preperation.
+
+The currently available implementation is still a draft; there will be additional optimizations + bells and whistles soon. For example, the current iteration does not use Galois representations to preclude low-degree torsion.
+
+The algorithm was developed with limited correspondence with AI. The implementation of the algorithm in Magma was carried out predominantly by AI. I have reviewed all AI-produced code and take full responsibility for the fidelity of the code and its faithfulness to the algorithm described in the in-preparation paper.
