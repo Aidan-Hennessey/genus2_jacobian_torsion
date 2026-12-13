@@ -1,0 +1,822 @@
+
+//# Step 1a: Use smalljac to get L polynomials at many p
+FOO := "torsion_growth";
+
+RunSmalljac := function(X, upper_limit)
+    // First ensure that the curve is simplified:
+    f,_:= HyperellipticPolynomials(X);
+
+    // Now run the command in smalljac
+    coeffs := Coefficients(f);
+    a0 := coeffs[1];
+    a1 := coeffs[2];
+    a2 := coeffs[3];
+    a3 := coeffs[4];
+    a4 := coeffs[5];
+    a5 := coeffs[6];
+    if #coeffs eq 6 then
+        command := Sprintf("~/lpdata2 %o \"%ox^5 + %ox^4 + %ox^3 + %ox^2 + %ox^1 + %o\" %o", FOO, a5,a4,a3,a2,a1,a0, upper_limit);
+    else
+        a6 := coeffs[7];
+        command := Sprintf("~/lpdata2 %o \"%ox^6 + %ox^5 + %ox^4 + %ox^3 + %ox^2 + %ox^1 + %o\" %o", FOO, a6,a5,a4,a3,a2,a1,a0, upper_limit);
+    end if;
+    print "System";
+    time System(command);
+    filename := Sprintf("%o_lpdata.txt", FOO);
+    frobs := Split(Read(filename), "\n");
+    return frobs;
+end function;
+
+function BoundedMobius(d)
+    L := [0 : i in [1..d]];
+    for n := d to 1 by -1 do
+        // choose L[n] so that the sum over multiples of n is 1
+        L[n] := 1 - &+[Integers() | L[k*n] : k in [2..d div n]];
+    end for;
+    return L;
+end function;
+
+//# Takes in a Jacobian of a genus 2 curve /Q and a positive integer d
+//# Computes bounds on the amount of torsion defined in degree <=d by 
+//# reducing mod many primes p. For each prime ell for which there is no 
+//# local obstruction to irrational low-degree torsion, find a corresponding prime
+//# p!=ell for which there is minimal low degree torsion mod p. 
+//# Returns a list of tuples (ell, p, val)
+function TorsionBounds(J, d : n := 10000)
+    Zx<x> := PolynomialRing(Integers());
+    C := Curve(J);
+
+    frobs := RunSmalljac(C, n);
+    Remove(~frobs, 1); //# first line of the smalljac output is curve info
+
+    exponents := BoundedMobius(d);
+    I4 := IdentityMatrix(Integers(), 4);
+
+    //# Step 1: low-degree point counts at each good prime, stored as <p, count>
+    data := [];
+    for elt in frobs do
+        frobpoly := Split(elt, ",");
+        if #frobpoly eq 2 then
+            assert frobpoly[2] eq "?"; //# missing data, bad prime
+            continue;
+        end if;
+
+        p  := StringToInteger(frobpoly[1]);
+        ap := StringToInteger(frobpoly[2]);
+        bp := StringToInteger(frobpoly[3]);
+        
+        //# in case smalljac includes all primes of good reduction for J, even when bad for C
+        if p eq 2 or Valuation(Discriminant(C), p) gt 0 then
+            continue;
+        end if;
+
+        M := CompanionMatrix(Zx![p^2, p*ap, bp, ap, 1]);
+        d_counts := [Determinant(I4 - M^f) : f in [1..d]];
+        count := Integers()!&*[d_counts[i]^exponents[i] : i in [1..d]];
+
+        Append(~data, <p, count>);
+    end for;
+
+    error if #data lt 2, "Need at least two good primes; increase n.";
+
+    //# Step 2: candidate ells. An unobstructed ell divides the count at every
+    //# good p != ell, so it divides the count at the first or second good prime.
+    candidates := Sort(SetToSequence(Set(PrimeDivisors(data[1][2]) cat PrimeDivisors(data[2][2]))));
+
+    //# Step 3: for each candidate ell, find p != ell minimizing v_ell(count_p)
+    results := [];
+    for ell in candidates do
+        best_val := -1;
+        best_p := 0;
+        for pair in data do
+            p := pair[1];
+            if p eq ell then
+                continue;
+            end if;
+            v := Valuation(pair[2], ell);
+            if best_val eq -1 or v lt best_val then
+                best_val := v;
+                best_p := p;
+            end if;
+            if v eq 0 then
+                break; //# ell is obstructed at p
+            end if;
+        end for;
+
+        if best_val ge 1 then
+            Append(~results, <ell, best_p, best_val>);
+        end if;
+    end for;
+
+    return results;
+end function;
+
+//# Takes in a genus 2 Jacobian /Q, positive integer d, prime ell, and
+//# good prime p!=ell.
+//# Returns a list whose f-th element is a pair (abstract group, map) for
+//# J_Fp(Fp^f)[ell^infty], for f ranging from 1 to d.
+function GeneratingSets(J, d, ell, p) //# now a misnomer
+    C := Curve(J);
+
+    sets := [* *];
+    for f in [1..d] do
+        G, m := Sylow(Jacobian(ChangeRing(C, GF(p, f))), ell);
+        Append(~sets, <G, m>);
+    end for;
+
+    return sets;
+end function;
+
+//# Takes in a positive integer, a prime, and a real number
+//# Returns a positive integer r, which will be used as the default
+//# precision for our unramified extension of Qp.
+function NecessaryPrecision(d, p, b)
+    return Ceiling(d^2/Log(p)*(2.5*Log(2)+2*b)); //# very slightly more juice to squeeze if we don't use 2d choose d < 4^d, but who cares
+end function;
+
+//# Given an integer n prime to p, return an integer a with n*a = -1 mod p.
+function IntegerNegativeInverse(n, p)
+    return Integers()!(-(GF(p)!n)^(-1));
+end function;
+
+// Magma's Hensel lift function kept giving me these silly
+// ``hensel lifting condition not satisfied" errors that
+// I believe are the result of a bug in Magma's implementation.
+// This is a simple Newton iteration that handles the cases I need:
+// x a simple root of f mod p.
+function HenselLift2(f, x)
+    df := Derivative(f);
+    assert Valuation(Evaluate(f, x)) gt 0;
+    assert Valuation(Evaluate(df, x)) eq 0;
+
+    //# Precision doubles each step, starting from at least 1 digit
+    for i in [1..Ceiling(Log(2, Parent(x)`DefaultPrecision)) + 1] do
+        fx := Evaluate(f, x);
+        if IsWeaklyZero(fx) then
+            break;
+        end if;
+        x := x - fx/Evaluate(df, x);
+    end for;
+
+    assert IsWeaklyZero(Evaluate(f, x));
+    return x;
+end function;
+
+//# Takes a sequence Q in P3(Qq) approximating a point on the Kummer surface, and
+//# Hensel lifts one coordinate to put it on the Kummer surface.
+function P3toKummer(Q, Kum, Qq)
+    R<t> := PolynomialRing(Qq);
+    g := DefiningPolynomial(Kum);
+    assert Valuation(Evaluate(g, Q)) gt 0;
+
+    for i in [1..4] do
+        if Valuation(Evaluate(Derivative(g, i), Q)) eq 0 then
+            h := Evaluate(g, [j eq i select t else R!Q[j] : j in [1..4]]);
+            Q[i] := HenselLift2(h, Q[i]);
+            //# try 
+            //#     Q[i] := HenselLift(h, Q[i]);
+            //# catch e
+            //#     h;
+            //#     Q[i];
+            //#     Valuation(Evaluate(h,Q[i]));
+            //#     Valuation(Evaluate(Derivative(h),Q[i]));
+            //# end try;
+            return Kum!Q;
+        end if;
+    end for;
+
+    error "No partial derivative of the Kummer equation is a unit at this point.";
+end function;
+
+//# Takes a point P on the Kummer surface over Qq approximating an m-torsion point
+//# (m prime to p), and iterates Q <- (M*Q - [M]Q)/(M-1) in an affine chart, where
+//# M = 0 mod p and M = 1 mod m. Each iteration roughly doubles the precision.
+function KummerToTorsion(P, m, Kum, Qq)
+    p := Prime(Qq);
+    r := Qq`DefaultPrecision;
+    num_iters := Ceiling(Log(r)/Log(2));
+    M := IntegerNegativeInverse(m, p) * m + 1;
+
+    //# affine chart: a coordinate that is a unit (stays a unit under Hensel lifting)
+    j := [i : i in [1..4] | Valuation(P[i]) eq 0][1];
+
+    for iter in [1..num_iters] do
+        MMP := M*P;
+        newP := [(M*P[i]/P[j] - MMP[i]/MMP[j])/(M-1) : i in [1..4]];
+        P := P3toKummer(newP, Kum, Qq);
+    end for;
+
+    return P;
+end function;
+
+//# Takes in a Kummer surface Kum over the unramified degree d' extension Qq of Qp with r digits of precision,
+//# a Kummer surface torsion point P of order m>2 over Fp^d' and lifts it to the unramified
+//# degree d' extension of Qp with r digits of precision.
+//# Returns the lifted torsion point
+function LiftTorsionPoint(Kum, Qq, P, m)
+    k, res := ResidueClassField(Integers(Qq));
+
+    //# lift coordinates arbitrarily, then put the point on Kum to precision >= 1
+    Q := [Qq | (k!P[i]) @@ res : i in [1..4]];
+    P0 := P3toKummer(Q, Kum, Qq);
+
+    return KummerToTorsion(P0, m, Kum, Qq);
+end function;
+
+//# Coordinates of y in the power basis of Qq/Qp, as integers mod N.
+//# Assumes y is integral.
+function QqCoordinates(y, f, N)
+    seq := f eq 1 select [y] else Eltseq(y);
+    return [(Integers()!(IntegerRing(Parent(c))!c)) mod N : c in seq];
+end function;
+
+//# Necessary condition for the root of an irreducible, primitive h in Z[x]
+//# to have height <= b: |h_i| <= binom(k, i) * e^(k*b) for all i, k = deg h.
+function PassesHeightBound(h, b)
+    k := Degree(h);
+    Bk := Exp(k*b);
+    return &and[Abs(Coefficient(h, i)) le Binomial(k, i)*Bk : i in [0..k]];
+end function;
+
+//# Takes in an element of Qq, a positive integer d, and a positive real b
+//# Returns an option -- (true, a') if a is identifiable as an algebraic number
+//# with degree <=d and height <=b, and (false, none) otherwise.
+function NumberIsAlgebraic(a, d, b)
+    Qq := Parent(a);
+    p := Prime(Qq);
+    f := Degree(Qq);
+    Z := Integers();
+    Zx<x> := PolynomialRing(Z);
+
+    if IsWeaklyZero(a) then
+        return true, x; //# minimal polynomial of 0
+    end if;
+
+    //# The lemma needs an integral element. Height is invariant under
+    //# inversion, so replace a by 1/a if needed and undo it at the end.
+    inverted := Valuation(a) lt 0;
+    alpha := inverted select 1/a else a;
+
+    r := Qq`DefaultPrecision;
+    N := p^r;
+
+    //# Row i is the coordinate vector of alpha^(i-1) mod p^r
+    A := Matrix(Z, d+1, f, &cat[QqCoordinates(alpha^i, f, N) : i in [0..d]]);
+
+    //# Lattice of c in Z^(d+1) with c*A = 0 mod p^r
+    K := KernelMatrix(VerticalJoin(A, N*IdentityMatrix(Z, f)));
+    L := Submatrix(K, 1, 1, Nrows(K), d+1);
+    R := LLL(L : Delta := 0.75);
+
+    rows := [R[i] : i in [1..Nrows(R)]];
+    _, idx := Min([Norm(v) : v in rows]);
+    v := rows[idx];
+
+    //# A minimal polynomial of degree <= d and height <= b has squared norm
+    //# at most binom(2d,d)*B^(2d), and LLL loses at most a factor 2^d (squared).
+    if Norm(v) gt 2^d * Binomial(2*d, d) * Exp(2*d*b) then
+        return false, 0;
+    end if;
+
+    //# By the lemma, the minimal polynomial of alpha is a factor of g
+    g := Zx!Eltseq(v);
+    for fac in Factorization(g) do
+        h := fac[1];
+        if IsWeaklyZero(Evaluate(h, alpha)) and PassesHeightBound(h, b) then
+            if inverted then
+                h := Zx!Reverse(Coefficients(h)); //# minimal polynomial of a = 1/alpha
+            end if;
+            return true, h;
+        end if;
+    end for;
+
+    return false, 0;
+end function;
+
+//# Takes in a point P on a Kummer surface of a Jacobian J and returns
+//# the quantity whose may square root may need to be adjoined to define
+//# the preimages of P.
+//# Assumes the curve is y^2 = f(x) (no h term) and that the Kummer surface uses
+//# the standard (Cassels-Flynn) embedding [1 : x1+x2 : x1*x2 : (F0 - 2*y1*y2)/(x1-x2)^2].
+function NewFieldRoot(J, P)
+    f, h := HyperellipticPolynomials(Curve(J));
+    assert h eq 0;
+
+    //# Points with P[1] = 0: divisors with a point at infinity, or the identity
+    if P[1] eq 0 then
+        if P[2] eq 0 and P[3] eq 0 then
+            return Parent(P[1])!1; //# identity [0:0:0:1]
+        elif Coefficient(f, 6) ne 0 then
+            return Coefficient(f, 6); //# sextic model: need sqrt(a6)
+        else
+            assert P[2] ne 0; //# quintic model: P = [0 : 1 : x1 : a5*x1^2]
+            return Evaluate(f, P[3]/P[2]); //# preimages (x1, +-y1) + infinity
+        end if;
+    end if;
+
+    alpha := -P[2]/P[1];
+    beta := P[3]/P[1];
+    m := P[4]/P[1];
+    disc := alpha^2 - 4*beta;
+
+    //# Double root x0 = -alpha/2: preimages 2(x0, +-y0) with y0^2 = f(x0)
+    if disc eq 0 then
+        return Evaluate(f, -alpha/2);
+    end if;
+
+    //# mu = f(x1) + f(x2), via power sums of the roots of x^2 + alpha x + beta
+    mu := 2*Coefficient(f, 0)
+        - Coefficient(f, 1)*alpha
+        + Coefficient(f, 2)*(alpha^2 - 2*beta)
+        + Coefficient(f, 3)*(-alpha^3 + 3*alpha*beta)
+        + Coefficient(f, 4)*(alpha^4 - 4*alpha^2*beta + 2*beta^2)
+        + Coefficient(f, 5)*(-alpha^5 + 5*alpha^3*beta - 5*alpha*beta^2)
+        + Coefficient(f, 6)*(alpha^6 - 6*alpha^4*beta + 9*alpha^2*beta^2 - 2*beta^3);
+
+    //# kappa = F0 - (alpha^2 - 4 beta) m = 2*y1*y2
+    kappa := 2*Coefficient(f, 6)*beta^3 - Coefficient(f, 5)*alpha*beta^2
+           + 2*Coefficient(f, 4)*beta^2 - Coefficient(f, 3)*alpha*beta
+           + 2*Coefficient(f, 2)*beta - Coefficient(f, 1)*alpha
+           + 2*Coefficient(f, 0) - disc*m;
+
+    //# gamma = 0: y = delta is constant, with delta^2 = (mu + kappa)/4
+    if mu eq kappa then
+        return mu + kappa;
+    end if;
+
+    return (mu - kappa)/disc; //# gamma^2
+end function;
+
+//# Takes in a Jacobian of a genus 2 curve /Q, a positive integer d, 
+//# a Qq point P on the associated Kummer surface, a height bound b, and the order m of P
+//# Returns an option -- if P is, to known precision, a degree <=d torsion point, return (true, K, Q),
+//# where Q is the torsion point and K is its field of definition. Otherwise, returns (false, none, none).
+function PointIsAlgebraic(J, d, P, b, m)
+    //# Normalize so the first nonzero coordinate is 1
+    j := [i : i in [1..4] | not IsWeaklyZero(P[i])][1];
+    xs := [P[i]/P[j] : i in [1..4]];
+
+    //# Each branch is <working field, coordinates so far>
+    branches := [* <Rationals(), [Rationals() | 0 : i in [1..j-1]] cat [Rationals() | 1]> *];
+
+    for i in [j+1..4] do
+        //# print "calling NumberIsAlgberaic";
+        //# time 
+        ok, h := NumberIsAlgebraic(xs[i], d, b);
+        if not ok then
+            return false, 0, 0;
+        end if;
+
+        //# h is irreducible over Q but may split over the working field
+        newbranches := [* *];
+        for br in branches do
+            L, coords := Explode(br);
+            print "factoring big polynomial";
+            //# h;
+            //# L;
+            //# time Roots(h, L);
+            //# time 
+            facs := Factorization(ChangeRing(h, L));
+            for fac in facs do
+                phi := fac[1];
+                if Degree(L) * Degree(phi) gt d then
+                    continue;
+                end if;
+
+                if Degree(phi) eq 1 then
+                    Append(~newbranches, <L, coords cat [-Coefficient(phi, 0)]>);
+                else
+                    M := ext<L | phi>;
+                    Lnew := AbsoluteField(M);
+                    Append(~newbranches, <Lnew, [Lnew | c : c in coords] cat [Lnew!M.1]>);
+                end if;
+            end for;
+        end for;
+        branches := newbranches;
+    end for;
+
+    //# Try candidates until one yields a certified m-torsion point
+    eqn := DefiningPolynomial(KummerSurface(J));
+    for br in branches do
+        L, coords := Explode(br);
+        if not IsZero(Evaluate(eqn, coords)) then
+            continue;
+        end if;
+
+        JL := BaseChange(J, L);
+        KumL := KummerSurface(JL);
+        PL := KumL!coords;
+        if m*PL ne KumL![0, 0, 0, 1] then //# [0:0:0:1] is the image of the identity
+            continue;
+        end if;
+
+        D := L!NewFieldRoot(JL, PL);
+        if D eq 0 or IsSquare(D) then
+            K := L;
+        else
+            if 2*Degree(L) gt d then
+                continue;
+            end if;
+            K := AbsoluteField(ext<L | Polynomial(L, [-D, 0, 1])>);
+            coords := [K | c : c in coords];
+        end if;
+
+        JK := BaseChange(J, K);
+        pts := Points(JK, KummerSurface(JK)!coords);
+        return true, K, pts[1];
+    end for;
+
+    return false, 0, 0;
+end function;
+
+//# Field of definition Q(s, q) of the 2-torsion point (x^2 - s*x + q, 0),
+//# where s, q lie in A
+function PairField(A, s, q)
+    if Type(A) eq FldRat then
+        return Rationals();
+    end if;
+    K := sub<A | s, q>;
+    return Degree(K) eq 1 select Rationals() else K;
+end function;
+
+//# Removes isomorphic duplicates from a list of fields
+function DistinctFields(fields)
+    distinct := [* *];
+    for K in fields do
+        new := true;
+        for K2 in distinct do
+            if Degree(K2) eq Degree(K) and (Degree(K) eq 1 or IsIsomorphic(K, K2)) then
+                new := false;
+                break;
+            end if;
+        end for;
+        if new then
+            Append(~distinct, K);
+        end if;
+    end for;
+    return distinct;
+end function;
+
+//# Takes in a Jacobian of a genus 2 curve /Q, a good prime p!=2, and a height bound b
+//# Returns a list of pairs (K, J(K)[2]) for which [K:Q]<=d and J 
+//# experiences primitive 2-torsion growth at K. Each J(K)[2] is really a
+//# pair (abstract abelian group, map into J(K))
+function TwoTorsionGrowth(J, p, b, d)
+    f, h := HyperellipticPolynomials(Curve(J));
+    assert h eq 0;
+
+    //# Loop over factors of f
+    fields := [* *];
+    for fac1 in Factorization(f) do
+        if Degree(fac1[1]) eq 1 then
+            L1 := Rationals();
+            theta1 := Roots(fac1[1])[1][1];
+        else
+            L1 := NumberField(fac1[1]);
+            theta1 := L1.1;
+        end if;
+
+        //# Quintic model: infinity is a Weierstrass point, and (x - theta1, 0) is defined over L1
+        if Degree(f) eq 5 and Degree(L1) le d then
+            Append(~fields, L1);
+        end if;
+
+        //# For each factor, adjoin a root, factor the rest, loop over factors
+        L1x<x> := PolynomialRing(L1);
+        for fac2 in Factorization((L1x!f) div (x - theta1)) do
+            if Degree(fac2[1]) eq 1 then
+                A := L1;
+                t1 := theta1;
+                t2 := -Coefficient(fac2[1], 0);
+            else
+                M := ext<L1 | fac2[1]>;
+                A := AbsoluteField(M);
+                t1 := A!(M!theta1);
+                t2 := A!M.1;
+            end if;
+
+            //# See where the pair is defined
+            K := PairField(A, t1 + t2, t1*t2);
+            if Degree(K) le d then
+                Append(~fields, K);
+            end if;
+        end for;
+    end for;
+
+    //# Remove duplicates (each pair is reached from both of its roots, and from conjugates)
+    results := [* *];
+    for K in DistinctFields(fields) do
+        JK := Degree(K) eq 1 select J else BaseChange(J, K);
+        G, mp := TwoTorsionSubgroup(JK);
+        Append(~results, <K, <G, mp>>);
+    end for;
+
+    return results;
+end function;
+
+//# Canonical integer keys for the Frobenius orbit of a Kummer point kp over a
+//# finite field, with Fs[e] = GF(p, e). The first key is that of kp itself.
+function KummerKeys(kp, Fs)
+    j := [i : i in [1..4] | kp[i] ne 0][1];
+    c := [kp[i]/kp[j] : i in [1..4]];
+    e := LCM([Degree(MinimalPolynomial(x)) : x in c]);
+    F := Fs[e];
+    p := Characteristic(F);
+    return [[e] cat &cat[[Integers()!y : y in Eltseq((F!x)^(p^i))] : x in c] : i in [0..e-1]];
+end function;
+
+//# Returns (true, status) if the Kummer point kp has been classified, else (false, false)
+function KnownStatus(status, kp, Fs)
+    key := KummerKeys(kp, Fs)[1];
+    if IsDefined(status, key) then
+        return true, status[key];
+    end if;
+    return false, false;
+end function;
+
+//# Gives every generator of <pt> (pt of order o), and every Frobenius conjugate,
+//# the same status. Their lifts are unit multiples or Galois conjugates of each other.
+procedure MarkCyclicSubgroup(~status, Kf, pt, o, good, ell, Fs)
+    for a in [1..o-1] do
+        if a mod ell ne 0 then
+            for key in KummerKeys(Kf!(a*pt), Fs) do
+                status[key] := good;
+            end for;
+        end if;
+    end for;
+end procedure;
+
+//# All embeddings of the field K1 into the field K2
+function FieldEmbeddings(K1, K2)
+    if Type(K1) eq FldRat then
+        return [map<K1 -> K2 | c :-> K2!c>];
+    end if;
+    return [hom<K1 -> K2 | rt[1]> : rt in Roots(DefiningPolynomial(K1), K2)];
+end function;
+
+//# Pushes a point Q of a Jacobian over K1 forward along iota: K1 -> K2, into JK over K2
+function PushPoint(Q, iota, JK)
+    R := PolynomialRing(BaseRing(JK));
+    return elt<JK | R![iota(c) : c in Coefficients(Q[1])], R![iota(c) : c in Coefficients(Q[2])], Q[3]>;
+end function;
+
+//# Takes a nonempty list of torsion points on JK and returns the subgroup they
+//# generate as (abstract group, map into JK), via a polycyclic presentation.
+function GroupFromPoints(JK, pts)
+    gens := [JK | ];
+    rels := [];                     //# rels[j] = <n, c> with n*gens[j] = sum_i c[i]*gens[i]
+    elts := [JK | JK!0];            //# elements of the subgroup generated so far
+    coords := [[Integers() | ]];    //# coords[i] = coordinates of elts[i] in terms of gens
+
+    for P in pts do
+        if P in elts then
+            continue;
+        end if;
+
+        //# n = order of P modulo the subgroup generated so far
+        n := 1;
+        Q := P;
+        while not (Q in elts) do
+            n +:= 1;
+            Q +:= P;
+        end while;
+        Append(~rels, <n, coords[Index(elts, Q)]>);
+
+        newelts := [JK | ];
+        newcoords := [];
+        for k in [0..n-1] do
+            for i in [1..#elts] do
+                Append(~newelts, elts[i] + k*P);
+                Append(~newcoords, coords[i] cat [k]);
+            end for;
+        end for;
+        elts := newelts;
+        coords := newcoords;
+        Append(~gens, P);
+    end for;
+
+    F := FreeAbelianGroup(#gens);
+    A, q := quo<F | [rels[j][1]*F.j - &+[F | rels[j][2][i]*F.i : i in [1..j-1]] : j in [1..#gens]]>;
+    mA := map<A -> JK | a :-> &+[JK | Eltseq(a @@ q)[i]*gens[i] : i in [1..#gens]]>;
+    return A, mA;
+end function;
+
+//# Takes in a Jacobian of a genus 2 curve /Q, a prime ell, a good prime p!=ell, a height bound b,
+//# and the ell-Sylow subgroup J(Q)[ell^infty] as an abstract group GQ with a map mQ into J(Q)
+//# Returns a list of pairs (K, J(K)[ell^infty]) for which [K:Q]<=d and J 
+//# experiences primitive ell-power torsion growth at K. Each J(K)[ell^infty] is really a
+//# pair (abstract abelian group, map into J(K))
+function EllTorsionGrowth(J, d, ell, p, b, GQ, mQ)
+    goods := [* *]; //# certified points <field of definition, point>
+    //if ell lt 5 then
+    //    return goods;
+    //end if;
+
+    //# If ell=2, get the 2-torsion (2-torsion points are Kummer nodes and can't be lifted)
+    if ell eq 2 then
+        print "trying 2 torsion growth";
+        for pair in TwoTorsionGrowth(J, p, b, d) do
+            K, grp := Explode(pair);
+            G2, m2 := Explode(grp);
+            for i in [1..Ngens(G2)] do
+                Append(~goods, <K, m2(G2.i)>);
+            end for;
+        end for;
+        print "did 2 torsion growth";
+    end if;
+    
+
+    //# Compute necessary precision r
+    r := NecessaryPrecision(d, p, b);
+    //r := 20;
+    Qp := pAdicField(p, r);
+    Fs := [GF(p, e) : e in [1..d]];
+    sylows := GeneratingSets(J, d, ell, p);
+    
+    r;
+
+    //# Status of each Kummer point over Fp^f seen so far: true = good, false = bad.
+    //# Keys are level-independent, so subfield results carry over automatically.
+    status := AssociativeArray(PowerSequence(Integers()));
+
+    //# Rational ell-power torsion is good, and so are its reductions. Kummer reduction is
+    //# coordinatewise after scaling to a primitive integer vector.
+    KumQ := KummerSurface(J);
+    for g in GQ do
+        if g eq GQ!0 then
+            continue;
+        end if;
+        c := [(KumQ!mQ(g))[i] : i in [1..4]];
+        v := [Integers()!(LCM([Denominator(x) : x in c])*x) : x in c];
+        v := [x div GCD(v) : x in v];
+        for key in KummerKeys([Fs[1]!x : x in v], Fs) do
+            status[key] := true;
+        end for;
+    end for;
+    for i in [1..Ngens(GQ)] do
+        Append(~goods, <Rationals(), mQ(GQ.i)>);
+    end for;
+
+    //# Loop upwards through f from 1 to d
+    for f in [1..d] do
+        G, mf := Explode(sylows[f]);
+        Kf := KummerSurface(Codomain(mf));
+        Qq := f eq 1 select Qp else UnramifiedExtension(Qp, f);
+        Kq := KummerSurface(BaseChange(J, Qq));
+
+        //# Increasing order, so ell*g is always classified before g
+        for g in Sort([g : g in G | g ne G!0], func<x, y | Order(x) - Order(y)>) do
+            o := Order(g);
+            if o eq 2 then
+                continue; //# only for ell = 2, handled above
+            end if;
+
+            pt := mf(g);
+            if KnownStatus(status, Kf!pt, Fs) then
+                continue;
+            end if;
+
+            //# Divisors of bad points are bad
+            known, good := KnownStatus(status, Kf!(ell*pt), Fs);
+            if known and not good then
+                MarkCyclicSubgroup(~status, Kf, pt, o, false, ell, Fs);
+                continue;
+            end if;
+
+            //# Lift and test
+            print "Lifting a point";
+            time P := LiftTorsionPoint(Kq, Qq, Kf!pt, o);
+            print "^^lift time";
+            //# print "testing algebraicity";
+            time ok, K, Q := PointIsAlgebraic(J, d, P, b, o);
+            print "^^alebraic point test time";
+            MarkCyclicSubgroup(~status, Kf, pt, o, ok, ell, Fs);
+            if ok then
+                Append(~goods, <K, Q>);
+            end if;
+        end for;
+    end for;
+
+    //# For each growth field K, J(K)[ell^infty] is generated by the pushforwards
+    //# of all certified points along all embeddings of their fields into K
+    results := [* *];
+    for K in DistinctFields([* gp[1] : gp in goods *]) do
+        JK := Degree(K) eq 1 select J else BaseChange(J, K);
+        pts := [JK | ];
+        for gp in goods do
+            for iota in FieldEmbeddings(gp[1], K) do
+                Append(~pts, PushPoint(gp[2], iota, JK));
+            end for;
+        end for;
+        A, mA := GroupFromPoints(JK, pts);
+        Append(~results, <K, <A, mA>>);
+    end for;
+
+    return results;
+end function;
+
+//# All composita of L and K (the factors of L tensor K) of degree <= d
+function Composita(L, K, d)
+    if Type(K) eq FldRat then
+        return [* L *];
+    elif Type(L) eq FldRat then
+        return [* K *];
+    end if;
+
+    result := [* *];
+    for fac in Factorization(ChangeRing(DefiningPolynomial(K), L)) do
+        if Degree(L)*Degree(fac[1]) gt d then
+            continue;
+        elif Degree(fac[1]) eq 1 then
+            Append(~result, L);
+        else
+            Append(~result, AbsoluteField(ext<L | fac[1]>));
+        end if;
+    end for;
+    return result;
+end function;
+
+//# Takes in a Jacobian of a genus 2 curve /Q, a positive integer d, and a list of "packages" each
+//# of the form (ell, output of EllTorsionGrowth)
+//# Returns a list of pairs (K, J(K)_tors) for which [K:Q]<=d and J experiences primitive torsion growth
+//# at K. As usual, each J(K)_tors is really a pair (abstract abelian group, map into J(K)).
+function CombinePackages(J, d, packages)
+    //# Growth fields are composita over all ell of fields of definition of
+    //# ell-power torsion points, with Q standing in for a trivial ell-component
+    fields := [* Rationals() *];
+    for pkg in packages do
+        new := [* *];
+        for L in fields do
+            for K in [* Rationals() *] cat [* pr[1] : pr in pkg[2] *] do
+                for M in Composita(L, K, d) do
+                    Append(~new, M);
+                end for;
+            end for;
+        end for;
+        fields := DistinctFields(new);
+    end for;
+
+    //# J(K)_tors is the direct sum of the J(K)[ell^infty], each generated by
+    //# pushforwards of the package groups along all embeddings into K
+    results := [* *];
+    for K in fields do
+        JK := Degree(K) eq 1 select J else BaseChange(J, K);
+        pts := [JK | ];
+        for pkg in packages do
+            for pr in pkg[2] do
+                K1, grp := Explode(pr);
+                A1, m1 := Explode(grp);
+                for iota in FieldEmbeddings(K1, K) do
+                    for i in [1..Ngens(A1)] do
+                        Append(~pts, PushPoint(m1(A1.i), iota, JK));
+                    end for;
+                end for;
+            end for;
+        end for;
+
+        //# Skip Q when J(Q)_tors is trivial (the all-trivial choice of components)
+        if #pts gt 0 then
+            A, mA := GroupFromPoints(JK, pts);
+            if #A gt 1 then
+                Append(~results, <K, <A, mA>>);
+            end if;
+        end if;
+    end for;
+
+    return results;
+end function;
+
+//# Takes in a Jacobian of a genus 2 curve over Q and a positive integer d
+//# Returns a list of all pairs (K, J(K)_tors) for which [K:Q]<=d and J 
+//# experiences primitive torsion growth at K. Each J(K)_tors is really a
+//# pair (abstract abelian group, map into J(K))
+function TorsionGrowth(J, d)
+    //# Compute the rational torsion subgroup
+    T, mT := TorsionSubgroup(J);
+
+    //# Run torsion bounds to get ells, p's
+    bounds := TorsionBounds(J, d);
+    if #bounds eq 0 then
+        return #T eq 1 select [* *] else [* <Rationals(), <T, mT>> *];
+    end if;
+    
+    bounds;
+
+    //# Height bound for Kummer points of torsion points (see note below)
+    b := HeightConstant(J);
+    
+    b;
+
+    //# Call each EllTorsionGrowth
+    packages := [* *];
+    for pair in bounds do
+        pair;
+        ell, p := Explode(pair);
+        S := SylowSubgroup(T, ell);
+        mQ := map<S -> J | s :-> mT(T!s)>;
+        Append(~packages, <ell, EllTorsionGrowth(J, d, ell, p, b, S, mQ)>);
+    end for;
+
+    //# Combine and return
+    return CombinePackages(J, d, packages);
+end function;
